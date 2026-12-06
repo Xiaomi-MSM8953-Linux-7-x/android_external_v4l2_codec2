@@ -10,6 +10,7 @@
 #include <C2PlatformSupport.h>
 #include <SimpleC2Interface.h>
 #include <android/hardware/graphics/common/1.0/types.h>
+#include <cutils/properties.h>
 #include <log/log.h>
 #include <media/stagefright/foundation/MediaDefs.h>
 
@@ -27,8 +28,18 @@ constexpr size_t k4KArea = 3840 * 2160;
 // with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
 // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
 constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
-// Input bitstream buffer size for up to 4k streams.
-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
+
+// The framework allocates every bitstream buffer of a decoder at this size. A driver that takes
+// the size the client asks for does not need the 16MB, which with eight buffers is 128MB for
+// one 1080p stream: a device can give its own size, in bytes, here.
+size_t inputBufferSizeFor1080p() {
+    static const size_t size = [] {
+        const int32_t value =
+                property_get_int32("ro.vendor.v4l2_codec2.decoder.input_buffer_size", 0);
+        return value > 0 ? static_cast<size_t>(value) : kInputBufferSizeFor1080p;
+    }();
+    return size;
+}
 
 size_t calculateInputBufferSize(size_t area) {
     if (area > k4KArea) {
@@ -37,8 +48,8 @@ size_t calculateInputBufferSize(size_t area) {
     }
 
     // Enlarge the input buffer for 4k video
-    if (area > k1080pArea) return kInputBufferSizeFor4K;
-    return kInputBufferSizeFor1080p;
+    if (area > k1080pArea) return 4 * inputBufferSizeFor1080p();
+    return inputBufferSizeFor1080p();
 }
 }  // namespace
 
@@ -330,7 +341,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
 
     addParameter(
             DefineParam(mMaxInputSize, C2_PARAMKEY_INPUT_MAX_BUFFER_SIZE)
-                    .withDefault(new C2StreamMaxBufferSizeInfo::input(0u, kInputBufferSizeFor1080p))
+                    .withDefault(new C2StreamMaxBufferSizeInfo::input(0u, inputBufferSizeFor1080p()))
                     .withFields({
                             C2F(mMaxInputSize, value).any(),
                     })
