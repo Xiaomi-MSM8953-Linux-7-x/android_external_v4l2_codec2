@@ -32,7 +32,7 @@ cc_defaults {
         "libutils",
     ],
 
-    required: ["android.hardware.media.c2-default-seccomp_policy"],
+    required: ["android.hardware.media.c2@1.2-default-seccomp_policy"],
 }
 
 cc_binary {
