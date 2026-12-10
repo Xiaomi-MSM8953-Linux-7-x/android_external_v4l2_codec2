@@ -29,6 +29,8 @@ public:
     c2_status_t status() const { return mInitStatus; }
     C2BlockPool::local_id_t getBlockPoolId() const { return mOutputBlockPoolIds->m.values[0]; }
     std::optional<VideoCodec> getVideoCodec() const { return mVideoCodec; }
+    // Whether streams with more than 8 bits per sample can be decoded.
+    bool supportsHighBitDepth() const { return mSupportsHighBitDepth; }
 
     static uint32_t getOutputDelay(VideoCodec codec);
 
@@ -102,6 +104,7 @@ private:
 
     c2_status_t mInitStatus;
     std::optional<VideoCodec> mVideoCodec;
+    bool mSupportsHighBitDepth = false;
 };
 
 }  // namespace android

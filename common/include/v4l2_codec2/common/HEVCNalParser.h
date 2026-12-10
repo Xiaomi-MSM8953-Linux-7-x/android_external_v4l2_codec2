@@ -30,6 +30,9 @@ public:
 
     // Find the HEVC video's color aspects in the current SPS NAL.
     bool findCodedColorAspects(ColorAspects* colorAspects) override;
+
+    // Find the bit depths of luma and chroma samples in the current SPS NAL.
+    bool findBitDepth(uint32_t* luma, uint32_t* chroma);
 };
 
 }  // namespace android

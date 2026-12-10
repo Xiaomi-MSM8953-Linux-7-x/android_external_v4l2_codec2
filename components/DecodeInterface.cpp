@@ -173,6 +173,13 @@ DecodeInterface::DecodeInterface(const std::string& name,
     }
 
     uint32_t defaultProfile = caps.defaultProfile;
+    for (uint32_t profile : profiles) {
+        if (profile == C2Config::PROFILE_HEVC_MAIN_10 || profile == C2Config::PROFILE_VP9_2 ||
+            profile == C2Config::PROFILE_AVC_HIGH_10) {
+            mSupportsHighBitDepth = true;
+        }
+    }
+
     if (defaultProfile == C2Config::PROFILE_UNUSED)
         defaultProfile = *std::min_element(profiles.begin(), profiles.end());
 

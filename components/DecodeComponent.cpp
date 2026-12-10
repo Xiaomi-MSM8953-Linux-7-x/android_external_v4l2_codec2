@@ -450,6 +450,24 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         return;
     } else if ((!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) ||
                mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
+        // A decoder that takes 8 bit streams only may drop the pictures of a deeper one without a
+        // word: the Venus firmware of MSM8953 does, and the client would wait for output forever.
+        // Fail instead, so that the client can turn to another decoder.
+        if (mIntfImpl->getVideoCodec() == VideoCodec::HEVC && !mIntfImpl->supportsHighBitDepth()) {
+            C2ReadView view = linearBlock.map().get();
+            if (view.error() == C2_OK) {
+                HEVCNalParser parser(view.data(), view.capacity());
+                uint32_t luma = 8, chroma = 8;
+                if (parser.locateSPS() && parser.findBitDepth(&luma, &chroma) &&
+                    (luma > 8 || chroma > 8)) {
+                    ALOGE("Unsupported bit depth of the HEVC stream: luma %u, chroma %u", luma,
+                          chroma);
+                    reportError(C2_BAD_VALUE);
+                    return;
+                }
+            }
+        }
+
         // Try to parse color aspects from bitstream for CSD work of non-secure H264 codec or HEVC
         // codec (HEVC will only be CENCv3 which is parseable for secure).
         C2StreamColorAspectsInfo::input codedAspects = {0u};

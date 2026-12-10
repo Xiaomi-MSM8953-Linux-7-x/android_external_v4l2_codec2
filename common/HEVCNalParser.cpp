@@ -218,6 +218,45 @@ uint8_t HEVCNalParser::type() const {
     return (*mCurrNalDataPos & kNALTypeMask) >> 1;
 }
 
+bool HEVCNalParser::findBitDepth(uint32_t* luma, uint32_t* chroma) {
+    ALOG_ASSERT(luma && chroma);
+    ALOG_ASSERT(type() == kSPSType);
+
+    // Skip first 2 bytes for the NALU header.
+    if (length() <= 2) return false;
+    NALBitReader br(mCurrNalDataPos + 2, length() - 2);
+
+    br.skipBits(4);  // sps_video_parameter_set_id
+    uint32_t spsMaxSublayersMinus1;
+    if (!br.getBitsGraceful(3, &spsMaxSublayersMinus1)) return false;
+    br.skipBits(1);  // sps_temporal_id_nesting_flag
+
+    if (!skipProfileTierLevel(&br, spsMaxSublayersMinus1)) return false;
+
+    uint32_t unused;
+    if (!parseUE(&br, &unused)) return false;  // sps_seq_parameter_set_id
+    uint32_t chromaFormatIdc;
+    if (!parseUE(&br, &chromaFormatIdc)) return false;
+    if (chromaFormatIdc == 3) br.skipBits(1);  // separate_colour_plane_flag
+    if (!parseUE(&br, &unused)) return false;  // pic_width_in_luma_samples
+    if (!parseUE(&br, &unused)) return false;  // pic_height_in_luma_samples
+    uint32_t conformanceWindowFlag;
+    if (!br.getBitsGraceful(1, &conformanceWindowFlag)) return false;
+    if (conformanceWindowFlag) {
+        for (int i = 0; i < 4; i++) {
+            if (!parseUE(&br, &unused)) return false;  // conf_win_*_offset
+        }
+    }
+    uint32_t lumaMinus8, chromaMinus8;
+    if (!parseUE(&br, &lumaMinus8)) return false;    // bit_depth_luma_minus8
+    if (!parseUE(&br, &chromaMinus8)) return false;  // bit_depth_chroma_minus8
+    if (lumaMinus8 > 8 || chromaMinus8 > 8) return false;
+
+    *luma = lumaMinus8 + 8;
+    *chroma = chromaMinus8 + 8;
+    return true;
+}
+
 bool HEVCNalParser::findCodedColorAspects(ColorAspects* colorAspects) {
     ALOG_ASSERT(colorAspects);
     ALOG_ASSERT(type() == kSPSType);
