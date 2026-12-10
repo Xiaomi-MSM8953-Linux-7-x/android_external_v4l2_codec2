@@ -11,7 +11,9 @@
 #include <inttypes.h>
 #include <linux/videodev2.h>
 #include <stdint.h>
+#include <string.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <C2.h>
@@ -283,6 +285,13 @@ void DecodeComponent::releaseTask() {
 
     mWeakThisFactory.InvalidateWeakPtrs();
     mDecoder = nullptr;
+
+    // The codec config belongs to the stream that ends here.
+    mCodecConfig.clear();
+    mCodecConfigPending = false;
+    mCodecConfigComplete = false;
+    mCodecConfigBlocks.clear();
+    mCodecConfigBlockPool = nullptr;
 }
 
 c2_status_t DecodeComponent::setListener_vb(const std::shared_ptr<C2Component::Listener>& listener,
@@ -459,6 +468,36 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         }
     }
 
+    if (shouldMergeCodecConfig()) {
+        // A decoder may handle an input buffer that holds nothing but codec config as a picture
+        // of its own. The Venus firmware of MSM8953 turns each of them into a picture to discard,
+        // and waits for an output buffer for it before it reports anything else, including the
+        // initial source change event. The output buffers are only allocated after that event,
+        // so the decoder would never output a frame. Keep the codec config here instead, and
+        // send it in one buffer with the next input, see processWork().
+        C2ReadView view = linearBlock.map().get();
+        if (view.error() != C2_OK) {
+            ALOGE("Failed to map the codec config of work(%d): %d", bitstreamId, view.error());
+            reportError(C2_CORRUPTED);
+            return;
+        }
+
+        // Consecutive codec config buffers (SPS, then PPS) are kept in order. The first one that
+        // comes after another input or after a flush starts a new codec config.
+        if (mCodecConfigComplete) {
+            mCodecConfig.clear();
+            mCodecConfigComplete = false;
+        }
+        mCodecConfig.insert(mCodecConfig.end(), view.data(), view.data() + view.capacity());
+        mCodecConfigPending = true;
+        ALOGD("Keep %u bytes of codec config of work(%d) for the next input, %zu bytes in total",
+              view.capacity(), bitstreamId, mCodecConfig.size());
+
+        // The work is done the same way as when the decoder has returned its input buffer.
+        onDecodeDone(bitstreamId, VideoDecoder::DecodeStatus::kOk);
+        return;
+    }
+
     processWorkBuffer(bitstreamId, linearBlock);
 }
 
@@ -467,7 +506,81 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
+    // A codec config that comes after this input is the one of a new sequence.
+    mCodecConfigComplete = true;
+    if (mCodecConfigPending) {
+        processWorkBufferWithCodecConfig(bitstreamId, linearBlock);
+        return;
+    }
+
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+bool DecodeComponent::shouldMergeCodecConfig() const {
+    // The input of a secure decoder cannot be read, and the other codecs either have no codec
+    // config or take it in a buffer of its own.
+    const std::optional<VideoCodec> codec = mIntfImpl->getVideoCodec();
+    return !mIsSecure && (codec == VideoCodec::H264 || codec == VideoCodec::HEVC);
+}
+
+void DecodeComponent::processWorkBufferWithCodecConfig(const int32_t bitstreamId,
+                                                       const C2ConstLinearBlock& linearBlock) {
+    ALOGV("%s(bitstreamId=%d)", __func__, bitstreamId);
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    // The input buffer of the client is passed to the decoder as it is, without copying it, and
+    // it may have no room in front of the frame. So allocate a buffer for this one input, and
+    // write the codec config and the frame to it.
+    if (!mCodecConfigBlockPool) {
+        c2_status_t status =
+                GetCodec2BlockPool(C2BlockPool::BASIC_LINEAR, nullptr, &mCodecConfigBlockPool);
+        if (status != C2_OK) {
+            ALOGE("Failed to get the block pool for the codec config: %d", status);
+            reportError(status);
+            return;
+        }
+    }
+
+    C2ReadView inputView = linearBlock.map().get();
+    if (inputView.error() != C2_OK) {
+        ALOGE("Failed to map the input of work(%d): %d", bitstreamId, inputView.error());
+        reportError(C2_CORRUPTED);
+        return;
+    }
+    const size_t inputSize = inputView.capacity();
+    const size_t size = mCodecConfig.size() + inputSize;
+
+    // The decoder refuses a buffer that is smaller than the size of its input format, however
+    // little of it is used. The buffers of the client are large enough.
+    const size_t capacity = std::max({size, static_cast<size_t>(linearBlock.capacity()),
+                                      mIntfImpl->getInputBufferSize()});
+    std::shared_ptr<C2LinearBlock> block;
+    c2_status_t status = mCodecConfigBlockPool->fetchLinearBlock(
+            static_cast<uint32_t>(capacity),
+            C2MemoryUsage(C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE), &block);
+    if (status != C2_OK || !block) {
+        ALOGE("Failed to fetch a linear block of %zu bytes: %d", capacity, status);
+        reportError(status != C2_OK ? status : C2_NO_MEMORY);
+        return;
+    }
+
+    {
+        C2WriteView outputView = block->map().get();
+        if (outputView.error() != C2_OK) {
+            ALOGE("Failed to map the linear block: %d", outputView.error());
+            reportError(C2_CORRUPTED);
+            return;
+        }
+        memcpy(outputView.data(), mCodecConfig.data(), mCodecConfig.size());
+        memcpy(outputView.data() + mCodecConfig.size(), inputView.data(), inputSize);
+    }
+    ALOGD("Prepend %zu bytes of codec config to the %zu bytes of work(%d)", mCodecConfig.size(),
+          inputSize, bitstreamId);
+
+    mCodecConfigPending = false;
+    // Keep the block until the decoder has returned it, as the work does for its input buffer.
+    mCodecConfigBlocks[bitstreamId] = block;
+    processWorkBuffer(bitstreamId, block->share(0, size, C2Fence()));
 }
 
 void DecodeComponent::processWorkBuffer(const int32_t bitstreamId,
@@ -491,6 +604,9 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
     auto it = mWorksAtDecoder.find(bitstreamId);
     ALOG_ASSERT(it != mWorksAtDecoder.end());
     C2Work* work = it->second.get();
+
+    // The decoder has released the buffer that held the codec config and this input, if any.
+    mCodecConfigBlocks.erase(bitstreamId);
 
     switch (status) {
     case VideoDecoder::DecodeStatus::kAborted:
@@ -716,6 +832,15 @@ void DecodeComponent::flushTask() {
 
     // Pending EOS work will be abandoned here due to component flush if any.
     mIsDraining = false;
+
+    // The works of the codec config are done already, so the client does not have to queue it
+    // again, and the decoder may have dropped it with the input it was sent in. Send it again
+    // with the first input after the flush, which does no harm if the decoder still has it.
+    if (!mCodecConfig.empty()) {
+        ALOGV("Keep %zu bytes of codec config over the flush", mCodecConfig.size());
+        mCodecConfigPending = true;
+        mCodecConfigComplete = true;
+    }
 }
 
 void DecodeComponent::reportAbandonedWorks() {
@@ -731,6 +856,7 @@ void DecodeComponent::reportAbandonedWorks() {
         abandonedWorks.emplace_back(std::move(kv.second));
     }
     mWorksAtDecoder.clear();
+    mCodecConfigBlocks.clear();
 
     for (auto& work : abandonedWorks) {
         // TODO: correlate the definition of flushed work result to framework.

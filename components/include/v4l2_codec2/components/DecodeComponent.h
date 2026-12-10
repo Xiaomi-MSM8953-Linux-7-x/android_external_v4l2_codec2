@@ -6,7 +6,9 @@
 #define ANDROID_V4L2_CODEC2_COMPONENTS_DECODE_COMPONENT_H
 
 #include <atomic>
+#include <map>
 #include <memory>
+#include <vector>
 
 #include <C2Component.h>
 #include <C2ComponentFactory.h>
@@ -69,6 +71,13 @@ protected:
     void processWork(const int32_t bitstreamId, const C2Work* work);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
 
+    // Whether the codec config is held back and sent together with the next input, instead of
+    // being queued to |mDecoder| in a buffer of its own.
+    bool shouldMergeCodecConfig() const;
+    // Send a copy of |linearBlock| with |mCodecConfig| prepended to |mDecoder|.
+    void processWorkBufferWithCodecConfig(const int32_t bitstreamId,
+                                          const C2ConstLinearBlock& linearBlock);
+
     // Get the buffer pool.
     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,
                                                       HalPixelFormat pixelFormat,
@@ -111,6 +120,20 @@ protected:
     // The bitstream ID of the works that output frames have been returned from |mDecoder|.
     // The order is display order.
     std::queue<int32_t> mOutputBitstreamIds;
+
+    // The codec config (H.264 SPS and PPS, HEVC VPS, SPS and PPS) of the stream, in the order it
+    // was queued. It is never sent to |mDecoder| in a buffer of its own, see processCSDWork().
+    std::vector<uint8_t> mCodecConfig;
+    // Set when |mCodecConfig| has to be prepended to the next input sent to |mDecoder|.
+    bool mCodecConfigPending = false;
+    // Set when |mCodecConfig| is complete, so the next codec config replaces it instead of being
+    // appended to it.
+    bool mCodecConfigComplete = false;
+    // The pool to allocate the buffers holding the codec config and the following input.
+    std::shared_ptr<C2BlockPool> mCodecConfigBlockPool;
+    // The buffers allocated from |mCodecConfigBlockPool| that are at |mDecoder|. The key is the
+    // bitstream ID of the work whose input they replace.
+    std::map<int32_t, std::shared_ptr<C2LinearBlock>> mCodecConfigBlocks;
 
     // Set to true when decoding the protected playback.
     bool mIsSecure = false;
