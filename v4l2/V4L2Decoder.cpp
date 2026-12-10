@@ -78,6 +78,24 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
     return false;
 }
 
+// Find the coded size and the visible rectangle of the H.264 SPS in front of the slices of
+// |input|. If there are several, the last one is returned.
+bool findH264SPSFrameSize(const C2ConstLinearBlock& input, ui::Size* codedSize,
+                          Rect* visibleRect) {
+    C2ReadView view = input.map().get();
+    if (view.error() != C2_OK) {
+        ALOGW("Failed to map the input to look for a SPS: %d", view.error());
+        return false;
+    }
+
+    bool found = false;
+    H264NalParser parser(view.data(), view.capacity());
+    while (parser.locateSPSBeforeSlice()) {
+        if (parser.findCodedSize(codedSize, visibleRect)) found = true;
+    }
+    return found;
+}
+
 }  // namespace
 
 // static
@@ -536,6 +554,22 @@ void V4L2Decoder::pumpDecodeRequest() {
               request.buffer->offset);
         inputBuffer->setPlaneDataOffset(0, request.buffer->offset);
         inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
+
+        // Remember the frame size of the SPS that is queued to the device, be it one of the codec
+        // config, which comes in front of a frame, or one in the stream. The device reports a
+        // source change for it later, and getVisibleRect() may need the frame cropping of the SPS
+        // then. The input of a secure decoder cannot be read.
+        if (!mIsSecure && mCodec == VideoCodec::H264) {
+            ui::Size spsCodedSize;
+            Rect spsVisibleRect;
+            if (findH264SPSFrameSize(request.buffer->dmabuf, &spsCodedSize, &spsVisibleRect)) {
+                ALOGV("SPS in bitstreamId=%d: coded size: %s, visible rect: %s", bitstreamId,
+                      toString(spsCodedSize).c_str(), toString(spsVisibleRect).c_str());
+                mH264SPSCodedSize = spsCodedSize;
+                mH264SPSVisibleRect = spsVisibleRect;
+            }
+        }
+
         std::vector<int> fds;
         fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
         // The bitstream was written by the CPU, and the C2 allocators leave it in its caches.
@@ -1003,6 +1037,24 @@ Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
     if (rect.isEmpty()) {
         ALOGW("visible size is empty");
         return Rect(codedSize.width, codedSize.height);
+    }
+
+    // A H.264 stream is coded in whole macroblocks, and its SPS tells which part of them to
+    // display: a 1920x1080 stream is coded as 1920x1088 with 8 rows cropped at the bottom. Some
+    // decoders are not told about the cropping by their firmware: the source change event of the
+    // Venus firmware of MSM8953 (VIDEO.VE.4.4) carries the coded size only, so the driver
+    // reports the whole coded frame as visible, and the rows of padding would be displayed.
+    // Take the visible rectangle from the last SPS queued to the device then, but only if that
+    // SPS is certainly the one the device is reporting: its coded size has to be the very one
+    // of the device. A device that reports any cropping of its own is trusted.
+    const Rect codedRect(codedSize.width, codedSize.height);
+    if (mCodec == VideoCodec::H264 && mH264SPSCodedSize && rect == codedRect &&
+        *mH264SPSCodedSize == codedSize && !mH264SPSVisibleRect.isEmpty() &&
+        contains(codedRect, mH264SPSVisibleRect) && mH264SPSVisibleRect != codedRect) {
+        ALOGI("The device reports no cropping of the coded size %s, use the visible rectangle %s "
+              "of the SPS",
+              toString(codedSize).c_str(), toString(mH264SPSVisibleRect).c_str());
+        return mH264SPSVisibleRect;
     }
 
     return rect;

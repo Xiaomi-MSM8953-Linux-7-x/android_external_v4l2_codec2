@@ -140,6 +140,12 @@ private:
     ui::Size mCodedSize;
     Rect mVisibleRect;
 
+    // The coded size and the visible rectangle of the last H.264 SPS that was queued to the
+    // device, if any. They correct the visible rectangle of a device that reports none, see
+    // getVisibleRect().
+    std::optional<ui::Size> mH264SPSCodedSize;
+    Rect mH264SPSVisibleRect;
+
     // Currently enqueued frame at the deocder device, mapped using V4L2 buffer ID.
     std::map<size_t, std::unique_ptr<VideoFrame>> mFrameAtDevice;
 

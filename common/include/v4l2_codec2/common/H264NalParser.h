@@ -7,6 +7,9 @@
 
 #include <stdint.h>
 
+#include <ui/Rect.h>
+#include <ui/Size.h>
+
 #include <v4l2_codec2/common/NalParser.h>
 
 namespace android {
@@ -27,12 +30,21 @@ public:
     // Locate the sequence parameter set (SPS).
     bool locateSPS() override;
     bool locateIDR() override;
+    // Locate the next SPS that comes before the first slice of the data. Unlike locateSPS(), this
+    // does not search the slices for start codes: the parameter sets of an access unit precede
+    // its slices, so only the few small NAL units in front of them are read.
+    bool locateSPSBeforeSlice();
 
     // Get the type of the current NAL unit.
     uint8_t type() const;
 
     // Find the H.264 video's color aspects in the current SPS NAL.
     bool findCodedColorAspects(ColorAspects* colorAspects) override;
+
+    // Find the size of the coded frames of the H.264 video in the current SPS NAL, and the part
+    // of them that is to be displayed: |visibleRect| is the coded frame without the frame
+    // cropping of the SPS, or the whole coded frame if the SPS has no valid frame cropping.
+    bool findCodedSize(ui::Size* codedSize, Rect* visibleRect);
 };
 
 }  // namespace android
