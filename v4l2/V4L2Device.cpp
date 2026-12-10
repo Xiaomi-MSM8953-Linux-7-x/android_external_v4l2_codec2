@@ -12,6 +12,13 @@
 #include <linux/v4l2-controls.h>
 #include <v4l2_codec2/v4l2/V4L2Device.h>
 
+#include <dirent.h>
+#include <stdlib.h>
+
+#include <fstream>
+
+#include <cutils/properties.h>
+
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/media.h>
@@ -2537,6 +2544,63 @@ void V4L2Device::closeDevice() {
     mDeviceFd.reset();
 }
 
+namespace {
+
+// Lists the video devices of the system in the order of their numbers. Drivers may ask for any
+// number, so the devices are taken from sysfs rather than from a range of numbers.
+//
+// Opening a device is not free of side effects with every driver: the camera_v2 stack of
+// Qualcomm starts a camera session on each open of one of its nodes. Devices whose name starts
+// with one of the comma separated prefixes in ro.vendor.v4l2_codec2.skip_devices are left alone.
+std::vector<std::string> listVideoDevices(const char* devicePattern) {
+    static constexpr const char* kSysfsDir = "/sys/class/video4linux";
+    static constexpr const char* kNodePrefix = "video";
+
+    std::vector<std::string> skipPrefixes;
+    char property[PROPERTY_VALUE_MAX];
+    property_get("ro.vendor.v4l2_codec2.skip_devices", property, "");
+    std::istringstream prefixes(property);
+    for (std::string prefix; std::getline(prefixes, prefix, ',');) {
+        if (!prefix.empty()) skipPrefixes.push_back(prefix);
+    }
+
+    std::vector<int> numbers;
+    DIR* dir = opendir(kSysfsDir);
+    if (dir == nullptr) {
+        ALOGE("Failed to open %s: %s", kSysfsDir, strerror(errno));
+        return {};
+    }
+    while (struct dirent* entry = readdir(dir)) {
+        const char* node = entry->d_name;
+        if (strncmp(node, kNodePrefix, strlen(kNodePrefix)) != 0) continue;
+        char* end = nullptr;
+        long number = strtol(node + strlen(kNodePrefix), &end, 10);
+        if (end == node + strlen(kNodePrefix) || *end != 0) continue;
+
+        std::string name;
+        std::ifstream(base::StringPrintf("%s/%s/name", kSysfsDir, node)) >> name;
+        bool skip = false;
+        for (const std::string& prefix : skipPrefixes) {
+            if (name.compare(0, prefix.size(), prefix) == 0) skip = true;
+        }
+        if (skip) {
+            ALOGV("Skipping device %s", node);
+            continue;
+        }
+        numbers.push_back(static_cast<int>(number));
+    }
+    closedir(dir);
+    std::sort(numbers.begin(), numbers.end());
+
+    std::vector<std::string> paths;
+    for (int number : numbers) {
+        paths.push_back(base::StringPrintf("%s%d", devicePattern, number));
+    }
+    return paths;
+}
+
+}  // namespace
+
 // static
 const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Type type) {
     // video input/output devices are registered as /dev/videoX in V4L2.
@@ -2564,9 +2628,7 @@ const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Typ
     }
 
     DeviceInfos deviceInfos;
-    for (int i = 0; i < 10; ++i) {
-        std::string path = base::StringPrintf("%s%d", kVideoDevicePattern, i);
-
+    for (const std::string& path : listVideoDevices(kVideoDevicePattern)) {
         scoped_refptr<V4L2Device> device = V4L2Device::create();
         if (!device->openDevicePath(path, type)) {
             continue;
