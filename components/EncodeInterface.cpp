@@ -314,9 +314,13 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
                     .withConstValue(new C2StreamBufferTypeSetting::input(0u, C2BufferData::GRAPHIC))
                     .build());
 
+    // The layout of the frames of an input surface is read from a mapping of the first one, and
+    // the gralloc mapper refuses to lock a buffer allocated with no CPU usage, such as those of
+    // the virtual display of a screen recording.
     addParameter(DefineParam(mInputMemoryUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
                          .withConstValue(new C2StreamUsageTuning::input(
-                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)))
+                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER) |
+                                             C2MemoryUsage::CPU_READ))
                          .build());
 
     addParameter(
